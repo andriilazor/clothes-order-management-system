@@ -1,0 +1,368 @@
+openapi: 3.1.0
+info:
+  title: Inventory Service API
+  version: 1.0.0
+  description: >-
+    Public contract of the Inventory service. On the Context Map, Inventory is
+    the upstream (supplier) and Ordering the downstream (customer) in a
+    Customer-Supplier relationship. Ordering's saga calls it to reserve stock
+    for an order ("Reserve stock for order"), to release the reservation as a
+    compensation ("Release reservation") and to read the reservation. Inventory
+    builds the allocation plan and reserves each line at a location of that plan.
+
+servers:
+  - url: http://localhost:8002
+    description: Local environment (direct run)
+  - url: http://inventory:8000
+    description: Docker Compose internal network (calls from the ordering service)
+
+paths:
+  /api/v1/stock-reservations:
+    post:
+      operationId: reserveStockForOrder
+      summary: Reserves stock for every line of an order
+      description: >-
+        Builds the allocation plan and reserves every line at a location of the
+        plan. No partial orders: if any line cannot be reserved anywhere, nothing
+        is reserved and 422 is returned (event "Stock reservation failed").
+        The reservation expires 15 minutes after reserving unless payment is
+        authorised. Idempotent for the same Idempotency-Key.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReserveStockRequest'
+            examples:
+              twoLines:
+                summary: Order with two sizes of one dress
+                value:
+                  orderId: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                  lines:
+                    - sku: "DRESS-RED-M"
+                      quantity: 2
+                    - sku: "DRESS-RED-L"
+                      quantity: 1
+      responses:
+        '201':
+          description: Stock reserved (event "Stock reserved")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockReservation'
+              examples:
+                reserved:
+                  value:
+                    stockReservationId: "3f2b8c1e-9a4d-4e7b-8f10-2c6d5e4a1b90"
+                    orderId: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                    status: "reserved"
+                    lines:
+                      - sku: "DRESS-RED-M"
+                        quantity: 2
+                        locationId: "b5a1d2c3-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+                      - sku: "DRESS-RED-L"
+                        quantity: 1
+                        locationId: "c6b2e3d4-5f6a-4b7c-9d8e-0f1a2b3c4d5e"
+                    reservedAt: "2026-11-26T10:00:00Z"
+                    expiresAt: "2026-11-26T10:15:00Z"
+                    releasedAt: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: An Sku in the request is not known to Inventory
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/IdempotencyConflict'
+        '422':
+          description: >-
+            Stock reservation failed: at least one line cannot be reserved at any
+            location (available online = on hand - reserved - store safety buffer)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/stock-reservations/{stockReservationId}:
+    get:
+      operationId: getStockReservation
+      summary: Reads a stock reservation and its current status
+      parameters:
+        - $ref: '#/components/parameters/StockReservationIdPath'
+      responses:
+        '200':
+          description: The stock reservation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockReservation'
+              examples:
+                released:
+                  value:
+                    stockReservationId: "3f2b8c1e-9a4d-4e7b-8f10-2c6d5e4a1b90"
+                    orderId: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                    status: "released"
+                    lines:
+                      - sku: "DRESS-RED-M"
+                        quantity: 2
+                        locationId: "b5a1d2c3-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+                    reservedAt: "2026-11-26T10:00:00Z"
+                    expiresAt: "2026-11-26T10:15:00Z"
+                    releasedAt: "2026-11-26T10:03:12Z"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/ReservationNotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/stock-reservations/{stockReservationId}/releases:
+    post:
+      operationId: releaseReservation
+      summary: Releases a stock reservation (compensation step)
+      description: >-
+        Called by Ordering's compensation policy ("Payment rejected: release the
+        reservation and reject the order") and cancellation policy ("Order
+        cancelled: release the reservation"). Idempotent for the same
+        Idempotency-Key.
+      parameters:
+        - $ref: '#/components/parameters/StockReservationIdPath'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReleaseReservationRequest'
+            examples:
+              paymentRejected:
+                value:
+                  reason: "payment_authorisation_rejected"
+      responses:
+        '200':
+          description: Reservation released (event "Reservation released")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockReservation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/ReservationNotFound'
+        '409':
+          $ref: '#/components/responses/IdempotencyConflict'
+        '422':
+          description: The reserved stock was already committed because a shipment was dispatched
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        Unique key of the business operation, generated by Ordering. A repeated
+        request with the same key returns the first result and never reserves
+        stock twice.
+      schema:
+        type: string
+        format: uuid
+
+    StockReservationIdPath:
+      name: stockReservationId
+      in: path
+      required: true
+      description: Identifier of the stock reservation (StockReservationId)
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Request does not match the contract (e.g. quantity 0, lower-case SKU, missing Idempotency-Key)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+    IdempotencyConflict:
+      description: The Idempotency-Key was already used with a different request body
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+    ReservationNotFound:
+      description: No stock reservation with this identifier
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+    ServiceUnavailable:
+      description: Inventory cannot reach its database; the caller retries later
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+  schemas:
+    Sku:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Z0-9-]+$'
+      description: One product in one size and colour (Value Object Sku); upper-case, no spaces
+      examples:
+        - "DRESS-RED-M"
+
+    Quantity:
+      type: integer
+      minimum: 1
+      maximum: 5
+      description: Units of one Sku per order (Value Object Quantity, at most 5 per size and colour)
+
+    ReservationStatus:
+      type: string
+      enum:
+        - reserved
+        - released
+        - expired
+        - committed
+      description: >-
+        reserved: "Stock reserved"; released: "Reservation released";
+        expired: "Reservation expired" (15 minutes without payment);
+        committed: "Reserved stock committed" (shipment dispatched)
+
+    ReserveStockRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - orderId
+        - lines
+      properties:
+        orderId:
+          type: string
+          format: uuid
+          description: Identifier of the order from the Ordering context (OrderId)
+        lines:
+          type: array
+          minItems: 1
+          description: Order lines; an order is never empty
+          items:
+            $ref: '#/components/schemas/ReservationLineRequest'
+
+    ReservationLineRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - sku
+        - quantity
+      properties:
+        sku:
+          $ref: '#/components/schemas/Sku'
+        quantity:
+          $ref: '#/components/schemas/Quantity'
+
+    ReleaseReservationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          enum:
+            - payment_authorisation_rejected
+            - order_cancelled_by_customer
+          description: Board event that triggered the release
+
+    StockReservation:
+      type: object
+      required:
+        - stockReservationId
+        - orderId
+        - status
+        - lines
+        - reservedAt
+        - expiresAt
+        - releasedAt
+      properties:
+        stockReservationId:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/ReservationStatus'
+        lines:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ReservedLine'
+        reservedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: reservedAt + 15 minutes (Value Object PaymentDeadline)
+        releasedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the reservation was released; null while it is not released
+
+    ReservedLine:
+      type: object
+      required:
+        - sku
+        - quantity
+        - locationId
+      properties:
+        sku:
+          $ref: '#/components/schemas/Sku'
+        quantity:
+          $ref: '#/components/schemas/Quantity'
+        locationId:
+          type: string
+          format: uuid
+          description: Warehouse or store chosen by the allocation plan (LocationId)
+
+    ProblemDetails:
+      type: object
+      description: Error envelope compliant with RFC 9457
+      required:
+        - type
+        - title
+        - status
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          format: int32
+        detail:
+          type: string
+        instance:
+          type: string
+        errorCode:
+          type: string
+          description: Stable code of the domain error
